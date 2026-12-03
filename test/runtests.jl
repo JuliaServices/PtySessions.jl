@@ -290,6 +290,27 @@ end
     wait(s)
 end
 
+# Start `cat`, let one expect time out (leaving its waiter task running), and
+# drop the session without closing it. Returns what the caller may keep.
+function abandon_after_expect_timeout()
+    s = PtySession(`cat`)
+    @test_throws ExpectTimeoutError expect(s, "never-appears"; timeout=0.05)
+    @test s.reader !== nothing && !istaskdone(s.reader)
+    return s.process, s.master
+end
+
+@testset "dropped session hangs up its child" begin
+    # Garbage collection must release an unclosed session even after expect
+    # timed out: the child gets its hangup (cat exits) and the master closes.
+    process, master = abandon_after_expect_timeout()
+    for _ in 1:3
+        GC.gc()
+        yield()
+    end
+    @test timedwait(() -> process_exited(process), 30.0) === :ok
+    @test timedwait(() -> !isopen(master), 30.0) === :ok
+end
+
 @testset "expect matches across chunk boundaries" begin
     # the marker arrives split across two writes while expect is waiting, so
     # the resumed (incremental) search must still see it straddle the boundary
