@@ -431,6 +431,42 @@ end
     @test !PtySessions.isactive(s)
 end
 
+@testset "a full pty blocks only the writing task" begin
+    # 500 KB of complete lines: more input than any pty buffers.
+    payload = ("x"^99 * "\n")^5000
+
+    s = PtySession(`sleep 100`; echo=false)   # never reads its terminal
+    # Writes go through a non-blocking, close-on-exec fd; a blocking write
+    # would run on the event-loop thread and freeze the whole process.
+    fd = Ref{Cint}(-1)
+    @test ccall(:uv_fileno, Cint, (Ptr{Cvoid}, Ptr{Cint}), s.writer.handle, fd) == 0
+    @test ccall(:fcntl, Cint, (Cint, Cint), fd[], Cint(3)) &
+          Base.Filesystem.JL_O_NONBLOCK != 0                     # F_GETFL
+    @test ccall(:fcntl, Cint, (Cint, Cint), fd[], Cint(1)) & 1 == 1  # F_GETFD
+    writer = @async try
+        write(s, payload)
+    catch e
+        e
+    end
+    # The write can never finish, yet the rest of the process keeps running.
+    sleep(0.2)
+    @test !istaskdone(writer)
+    # close hangs up the terminal and drops input the pty has not accepted.
+    close(s; force=true)
+    @test fetch(writer) isa Base.IOError
+    wait(s)
+
+    # A child echoing its input back: writing more than the pty holds while
+    # another task reads must not deadlock.
+    s = PtySession(`cat`; echo=false)
+    writer = @async write(s, payload, "DONE\n")
+    out = readuntil(s, "DONE")
+    @test count(==('x'), out) == count(==('x'), payload)
+    wait(writer)
+    close(s)
+    wait(s)
+end
+
 @testset "error paths" begin
     @test_throws Base.IOError PtySession(`this-command-does-not-exist-8b1b437c`)
     s = PtySession(`cat`)
