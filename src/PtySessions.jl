@@ -243,12 +243,37 @@ end
 # translated — writing to a hung-up session is a real error.
 _is_pty_hangup(e) = e isa Base.IOError && e.code == Base.UV_EIO
 
+# Wait until the master has buffered data (false) or its output has ended
+# (true). Every read that may wait on the master goes through here.
+#
+# On Linux a pty master never reports its end with a zero-length read; the end
+# is the EIO above. libuv, however, reports EOF when epoll flags a hangup right
+# after a short read, assuming the short read drained the fd. A Linux pty read
+# is short by design (one 4 KiB line-discipline buffer at most), so once the
+# child exits, that shortcut fires while kernel-buffered output remains. A Linux
+# EOF therefore only means "hangup seen": clear it and read again until EIO.
+# Each such EOF follows a read that returned data, so the loop always makes
+# progress; a second EOF with no data in between is a real zero-length read and
+# is final. macOS ends with a zero-length read and never takes the shortcut
+# (libuv watches pty fds with a select thread there), so its EOF is final.
 function _eof(master::Base.TTY)
-    try
-        return eof(master)
-    catch e
-        _is_pty_hangup(e) && return true
-        rethrow()
+    reset = false
+    while true
+        at_eof = try
+            eof(master)
+        catch e
+            _is_pty_hangup(e) && return true
+            rethrow()
+        end
+        at_eof || return false
+        @static if Sys.islinux()
+            if !reset && master.status == Base.StatusEOF
+                Base.reseteof(master)
+                reset = true
+                continue
+            end
+        end
+        return true
     end
 end
 
@@ -256,28 +281,22 @@ Base.isopen(s::PtySession) = isopen(s.master)
 Base.eof(s::PtySession) = bytesavailable(s.pending) > 0 ? false : _eof(s.master)
 Base.bytesavailable(s::PtySession) = bytesavailable(s.pending) + bytesavailable(s.master)
 
+# Reads below call `_eof` before touching the master: once it returns false the
+# master's buffer holds data, so the master read that follows performs no I/O.
 function Base.readavailable(s::PtySession)
     if bytesavailable(s.pending) > 0
         out = read(s.pending)
         bytesavailable(s.master) > 0 && append!(out, readavailable(s.master))
         return out
     end
-    try
-        return readavailable(s.master)
-    catch e
-        _is_pty_hangup(e) && return UInt8[]
-        rethrow()
-    end
+    _eof(s.master) && return UInt8[]
+    return readavailable(s.master)
 end
 
 function Base.read(s::PtySession, ::Type{UInt8})
     bytesavailable(s.pending) > 0 && return read(s.pending, UInt8)
-    try
-        return read(s.master, UInt8)
-    catch e
-        _is_pty_hangup(e) && throw(EOFError())
-        rethrow()
-    end
+    _eof(s.master) && throw(EOFError())
+    return read(s.master, UInt8)
 end
 
 function Base.unsafe_read(s::PtySession, p::Ptr{UInt8}, n::UInt)
@@ -288,13 +307,12 @@ function Base.unsafe_read(s::PtySession, p::Ptr{UInt8}, n::UInt)
         n -= k
         p += k
     end
-    if n > 0
-        try
-            unsafe_read(s.master, p, n)
-        catch e
-            _is_pty_hangup(e) && throw(EOFError())
-            rethrow()
-        end
+    while n > 0
+        _eof(s.master) && throw(EOFError())
+        k = min(n, UInt(bytesavailable(s.master)))
+        unsafe_read(s.master, p, k)
+        n -= k
+        p += k
     end
     return nothing
 end

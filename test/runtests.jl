@@ -93,6 +93,36 @@ end
     close(s)
 end
 
+@testset "output that outlives the child is read in full" begin
+    # The child writes more than one pty read returns (a Linux read stops at
+    # 4095 bytes) and exits before the first read, so the hangup is already
+    # pending when reading starts. libuv then reports EOF after the first short
+    # read; every byte must still arrive. Waiting first is Linux-only: macOS
+    # discards pty output that is still unread when the child exits.
+    if Sys.islinux()
+        n = 8000
+        cmd = `sh -c "printf '%0$(n)d' 0; printf END"`
+        s = PtySession(cmd; echo=false)
+        wait(s)
+        @test count(==('0'), read(s, String)) == n
+        close(s)
+
+        s = PtySession(cmd; echo=false)
+        wait(s)
+        nread = 0
+        while !eof(s)
+            nread += count(==(UInt8('0')), readavailable(s))
+        end
+        @test nread == n
+        close(s)
+
+        s = PtySession(cmd; echo=false)
+        wait(s)
+        @test endswith(expect(s, "END"; timeout=15), "END")
+        close(s)
+    end
+end
+
 @testset "working directory" begin
     mktempdir() do tmp
         s = PtySession(`sh -c "pwd"`; dir=tmp)
