@@ -49,7 +49,11 @@ Construct with [`PtySession(cmd::Cmd)`](@ref); see [`isactive`](@ref),
 """
 mutable struct PtySession <: IO
     const process::Base.Process
+    # reads the child's output; owns the master fd
     const master::Base.TTY
+    # writes the child's input through a close-on-exec dup of the master fd;
+    # see `_open_writer`
+    const writer::Base.PipeEndpoint
     const cmd::Cmd
     # output already pulled off the master but not yet consumed by the user
     # (expect reads ahead: data after a match arrives in the same chunk)
@@ -162,6 +166,15 @@ function PtySession(cmd::Cmd; env=nothing, dir=nothing,
         rethrow()
     end
 
+    local writer::Base.PipeEndpoint
+    try
+        writer = _open_writer(master_fd)
+    catch
+        close(master)
+        ccall(:close, Cint, (Cint,), slave_fd)
+        rethrow()
+    end
+
     local process::Base.Process
     try
         # detach: the child calls setsid(2), getting its own session and
@@ -169,6 +182,7 @@ function PtySession(cmd::Cmd; env=nothing, dir=nothing,
         slave = RawFD(slave_fd)
         process = run(detach(spawn_cmd), slave, slave, slave; wait=false)
     catch
+        close(writer)
         close(master)
         ccall(:close, Cint, (Cint,), slave_fd)
         rethrow()
@@ -179,8 +193,8 @@ function PtySession(cmd::Cmd; env=nothing, dir=nothing,
     ccall(:close, Cint, (Cint,), slave_fd)
 
     events = Channel{Tuple{UInt, UInt, Symbol}}(32)
-    session = PtySession(process, master, cmd, PipeBuffer(), nothing, 0, 0,
-                         events, ReentrantLock())
+    session = PtySession(process, master, writer, cmd, PipeBuffer(), nothing,
+                         0, 0, events, ReentrantLock())
     return finalizer(_close_unreachable, session)
 end
 
@@ -200,6 +214,34 @@ function _close_unreachable(s::PtySession)
         errormonitor(@async close(master))
     end
     return nothing
+end
+
+@static if Sys.isapple()
+    const F_DUPFD_CLOEXEC = Cint(67)
+else
+    const F_DUPFD_CLOEXEC = Cint(1030)
+end
+
+# libuv opens a pty master as a TTY handle in blocking-write mode: it only
+# reopens slave ttys, so a master keeps its blocking fd, and every write runs
+# write(2) to completion on the event-loop thread. Once the child stops reading
+# (or its echoed output fills the pty because nobody reads it yet), that write
+# blocks the thread that runs the event loop, freezing every task, timer, and
+# stream in the process. Writes therefore go through a pipe handle on a dup of
+# the master: libuv makes the shared file description non-blocking and queues
+# what the pty cannot take yet, so a full pty blocks only the writing task.
+# Reads stay on the TTY handle, which tolerates the non-blocking fd and keeps
+# the EOF handling ptys need. The dup is close-on-exec from creation, like the
+# master itself.
+function _open_writer(master_fd::Cint)
+    fd = ccall(:fcntl, Cint, (Cint, Cint, Cint...), master_fd, F_DUPFD_CLOEXEC, Cint(0))
+    Base.systemerror("fcntl(F_DUPFD_CLOEXEC)", fd < 0)
+    try
+        return Base.PipeEndpoint(RawFD(fd))  # takes ownership of fd
+    catch
+        ccall(:close, Cint, (Cint,), fd)
+        rethrow()
+    end
 end
 
 """
@@ -252,7 +294,7 @@ end
 
 # ── IO interface ────────────────────────────────────────────────────────────
 # Reads consult the pending (readahead) buffer first, then the master stream;
-# writes go straight to the master.
+# writes go to the writer handle (see `_open_writer`).
 
 # On Linux, read(2) on a pty master fails with EIO once the last slave fd is
 # closed (i.e. the child exited and its terminal hung up); macOS/BSD return a
@@ -262,12 +304,37 @@ end
 # translated — writing to a hung-up session is a real error.
 _is_pty_hangup(e) = e isa Base.IOError && e.code == Base.UV_EIO
 
+# Wait until the master has buffered data (false) or its output has ended
+# (true). Every read that may wait on the master goes through here.
+#
+# On Linux a pty master never reports its end with a zero-length read; the end
+# is the EIO above. libuv, however, reports EOF when epoll flags a hangup right
+# after a short read, assuming the short read drained the fd. A Linux pty read
+# is short by design (one 4 KiB line-discipline buffer at most), so once the
+# child exits, that shortcut fires while kernel-buffered output remains. A Linux
+# EOF therefore only means "hangup seen": clear it and read again until EIO.
+# Each such EOF follows a read that returned data, so the loop always makes
+# progress; a second EOF with no data in between is a real zero-length read and
+# is final. macOS ends with a zero-length read and never takes the shortcut
+# (libuv watches pty fds with a select thread there), so its EOF is final.
 function _eof(master::Base.TTY)
-    try
-        return eof(master)
-    catch e
-        _is_pty_hangup(e) && return true
-        rethrow()
+    reset = false
+    while true
+        at_eof = try
+            eof(master)
+        catch e
+            _is_pty_hangup(e) && return true
+            rethrow()
+        end
+        at_eof || return false
+        @static if Sys.islinux()
+            if !reset && master.status == Base.StatusEOF
+                Base.reseteof(master)
+                reset = true
+                continue
+            end
+        end
+        return true
     end
 end
 
@@ -275,28 +342,22 @@ Base.isopen(s::PtySession) = isopen(s.master)
 Base.eof(s::PtySession) = bytesavailable(s.pending) > 0 ? false : _eof(s.master)
 Base.bytesavailable(s::PtySession) = bytesavailable(s.pending) + bytesavailable(s.master)
 
+# Reads below call `_eof` before touching the master: once it returns false the
+# master's buffer holds data, so the master read that follows performs no I/O.
 function Base.readavailable(s::PtySession)
     if bytesavailable(s.pending) > 0
         out = read(s.pending)
         bytesavailable(s.master) > 0 && append!(out, readavailable(s.master))
         return out
     end
-    try
-        return readavailable(s.master)
-    catch e
-        _is_pty_hangup(e) && return UInt8[]
-        rethrow()
-    end
+    _eof(s.master) && return UInt8[]
+    return readavailable(s.master)
 end
 
 function Base.read(s::PtySession, ::Type{UInt8})
     bytesavailable(s.pending) > 0 && return read(s.pending, UInt8)
-    try
-        return read(s.master, UInt8)
-    catch e
-        _is_pty_hangup(e) && throw(EOFError())
-        rethrow()
-    end
+    _eof(s.master) && throw(EOFError())
+    return read(s.master, UInt8)
 end
 
 function Base.unsafe_read(s::PtySession, p::Ptr{UInt8}, n::UInt)
@@ -307,22 +368,21 @@ function Base.unsafe_read(s::PtySession, p::Ptr{UInt8}, n::UInt)
         n -= k
         p += k
     end
-    if n > 0
-        try
-            unsafe_read(s.master, p, n)
-        catch e
-            _is_pty_hangup(e) && throw(EOFError())
-            rethrow()
-        end
+    while n > 0
+        _eof(s.master) && throw(EOFError())
+        k = min(n, UInt(bytesavailable(s.master)))
+        unsafe_read(s.master, p, k)
+        n -= k
+        p += k
     end
     return nothing
 end
 
-Base.write(s::PtySession, b::UInt8) = write(s.master, b)
-Base.unsafe_write(s::PtySession, p::Ptr{UInt8}, n::UInt) = unsafe_write(s.master, p, n)
-Base.flush(s::PtySession) = flush(s.master)
+Base.write(s::PtySession, b::UInt8) = write(s.writer, b)
+Base.unsafe_write(s::PtySession, p::Ptr{UInt8}, n::UInt) = unsafe_write(s.writer, p, n)
+Base.flush(s::PtySession) = flush(s.writer)
 Base.isreadable(s::PtySession) = bytesavailable(s.pending) > 0 || isreadable(s.master)
-Base.iswritable(s::PtySession) = iswritable(s.master)
+Base.iswritable(s::PtySession) = iswritable(s.writer)
 
 # ── expect ──────────────────────────────────────────────────────────────────
 
@@ -552,6 +612,7 @@ Base.readuntil(s::PtySession, delim::AbstractChar; kwargs...) =
 Close the master side of the pty. Children that read their terminal observe
 the hangup (end-of-file on macOS/BSD, `EIO` on Linux) and typically exit on
 their own — though their exit status after a hangup is platform-dependent.
+Writes still waiting for room in the pty fail with an `IOError`.
 Call `wait(session)` afterwards to reap the process. With `force=true`, also
 send `SIGKILL` to the session process group if its leader is still running.
 """
@@ -559,10 +620,27 @@ function Base.close(s::PtySession; force::Bool=false)
     force && isactive(s) && kill(s, Base.SIGKILL)
     lock(s.fd_lock)
     try
+        _close_dropping_writes(s.writer)
         close(s.master)
     finally
         unlock(s.fd_lock)
     end
+    return nothing
+end
+
+# Base's `close` lets queued writes finish before closing, which never happens
+# while the child leaves its input unread. Closing a session hangs up the
+# terminal, so input the pty has not accepted yet is dropped instead: libuv
+# cancels those writes and their tasks get an `IOError`.
+function _close_dropping_writes(stream::Base.PipeEndpoint)
+    Base.iolock_begin()
+    if stream.handle != C_NULL && stream.status != Base.StatusClosing &&
+       stream.status != Base.StatusClosed
+        ccall(:jl_forceclose_uv, Cvoid, (Ptr{Cvoid},), stream.handle)
+        stream.status = Base.StatusClosing
+    end
+    Base.iolock_end()
+    close(stream)  # waits for libuv's close callback
     return nothing
 end
 
