@@ -179,8 +179,27 @@ function PtySession(cmd::Cmd; env=nothing, dir=nothing,
     ccall(:close, Cint, (Cint,), slave_fd)
 
     events = Channel{Tuple{UInt, UInt, Symbol}}(32)
-    return PtySession(process, master, cmd, PipeBuffer(), nothing, 0, 0,
-                      events, ReentrantLock())
+    session = PtySession(process, master, cmd, PipeBuffer(), nothing, 0, 0,
+                         events, ReentrantLock())
+    return finalizer(_close_unreachable, session)
+end
+
+# A session dropped without `close` normally hangs up its child when the master
+# stream's own finalizer closes it. That never happens once `expect` has timed
+# out: its `eof` waiter task (kept for the next `expect`) holds the master, and
+# Base keeps a stream reachable while a task waits on it. So when the session
+# itself becomes unreachable with that waiter still running, close the master.
+# The waiter then sees end-of-file and finishes, the child gets its hangup, and
+# the fd is released. Finalizers must not block or switch tasks, so the close
+# runs in a new task. Without a running waiter nothing holds the master, and its
+# own finalizer closes it.
+function _close_unreachable(s::PtySession)
+    reader = s.reader
+    if reader !== nothing && !istaskdone(reader)
+        master = s.master
+        errormonitor(@async close(master))
+    end
+    return nothing
 end
 
 """
